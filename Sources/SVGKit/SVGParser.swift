@@ -272,6 +272,9 @@ public final class SVGParser: @unchecked Sendable { // swiftlint:disable:this ty
     /// Current viewBox for coordinate resolution
     private var currentViewBox: (minX: Double, minY: Double, width: Double, height: Double)?
 
+    /// Ids of the <use> references in resolution now (to stop cyclic references)
+    private var activeUseIds: Set<String> = []
+
     /// Maximum depth for resolving nested <use> references
     private let maxUseDepth = 10
 
@@ -393,36 +396,37 @@ public final class SVGParser: @unchecked Sendable { // swiftlint:disable:this ty
         )
     }
 
-    /// Collects root-level elements (paths and groups) in document order
+    /// Collects child elements (paths and groups) in document order
     private func collectRootElements(
         from element: XMLElement,
         inheritedAttributes: [String: String]
     ) throws -> [SVGElement] {
-        var elements: [SVGElement] = []
-        for child in element.children ?? [] {
-            guard let childElement = child as? XMLElement else { continue }
-            let name = elementName(childElement)
-
-            // Skip defs, style, and other non-renderable elements
-            if name == "defs" || name == "style" || name == "metadata" || name == "title" || name == "desc" {
-                continue
-            }
-
-            if name == "g" {
-                let group = try parseGroup(childElement, inheritedAttributes: inheritedAttributes)
-                elements.append(.group(group))
-            } else if name == "path", let pathData = attributeValue(childElement, forName: "d") {
-                let pathAttrs = mergeAttributes(from: childElement, with: inheritedAttributes)
-                let path = try createSVGPath(pathData: pathData, attributes: pathAttrs)
-                elements.append(.path(path))
-            } else if let element = try convertShapeToElement(
-                childElement,
-                attributes: mergeAttributes(from: childElement, with: inheritedAttributes)
-            ) {
-                elements.append(element)
-            }
+        try (element.children ?? []).flatMap { child -> [SVGElement] in
+            guard let childElement = child as? XMLElement else { return [] }
+            return try convertToElements(childElement, inheritedAttributes: inheritedAttributes)
         }
-        return elements
+    }
+
+    /// Converts one XML element to renderable elements.
+    /// Returns an empty array for `<defs>`, `<style>`, `<mask>` and other elements that do not render.
+    private func convertToElements(
+        _ element: XMLElement,
+        inheritedAttributes: [String: String]
+    ) throws -> [SVGElement] {
+        let name = elementName(element)
+
+        if name == "g" {
+            return try [.group(parseGroup(element, inheritedAttributes: inheritedAttributes))]
+        }
+        if name == "use" {
+            return try resolveUseElement(element, inheritedAttributes: inheritedAttributes)
+        }
+
+        let attrs = mergeAttributes(from: element, with: inheritedAttributes)
+        if name == "path", let pathData = attributeValue(element, forName: "d") {
+            return try [.path(createSVGPath(pathData: pathData, attributes: attrs))]
+        }
+        return try convertShapeToElement(element, attributes: attrs).map { [$0] } ?? []
     }
 
     /// Parses SVG from a file URL
@@ -506,8 +510,8 @@ public final class SVGParser: @unchecked Sendable { // swiftlint:disable:this ty
 
         // Process <use> elements
         if name == "use" {
-            let (usePaths, _) = try resolveUseElement(element, inheritedAttributes: attrs)
-            paths.append(contentsOf: usePaths)
+            let elements = try resolveUseElement(element, inheritedAttributes: inheritedAttributes)
+            paths.append(contentsOf: flattenPaths(elements))
             return // Don't recurse into <use> children
         }
 
@@ -1025,25 +1029,18 @@ public final class SVGParser: @unchecked Sendable { // swiftlint:disable:this ty
     /// - Parameters:
     ///   - useElement: The <use> element to resolve
     ///   - inheritedAttributes: Attributes inherited from parent elements
-    ///   - depth: Current recursion depth (to prevent infinite loops)
-    /// - Returns: Tuple of (paths, groups) resolved from the referenced element
+    /// - Returns: Referenced content in document order, in one group if <use> has an offset or a transform
     private func resolveUseElement(
         _ useElement: XMLElement,
-        inheritedAttributes: [String: String],
-        depth: Int = 0
-    ) throws -> (paths: [SVGPath], groups: [SVGGroup]) {
-        // Check depth limit to prevent infinite recursion
-        guard depth < maxUseDepth else {
-            return ([], [])
-        }
-
+        inheritedAttributes: [String: String]
+    ) throws -> [SVGElement] {
         // Get href or xlink:href attribute
         let href = attributeValue(useElement, forName: "href")
             ?? attributeValue(useElement, forName: "xlink:href")
 
         // Validate href format (should be #id)
         guard let href, href.hasPrefix("#"), href.count > 1 else {
-            return ([], [])
+            return []
         }
 
         let refId = String(href.dropFirst())
@@ -1051,46 +1048,64 @@ public final class SVGParser: @unchecked Sendable { // swiftlint:disable:this ty
         // Find referenced element
         guard let referencedElement = symbolDefs[refId] ?? elementDefs[refId] else {
             logger.warning("SVG <use> references missing id '\(refId)'")
-            return ([], [])
+            return []
         }
+
+        // Stop at a cyclic reference or at the depth limit
+        guard activeUseIds.count < maxUseDepth, activeUseIds.insert(refId).inserted else {
+            return []
+        }
+        defer { activeUseIds.remove(refId) }
 
         // Merge attributes from <use> element
         let attrs = mergeAttributes(from: useElement, with: inheritedAttributes)
+
+        // <symbol> renders only through <use>, so convertToElements does not process it
+        let elements = if elementName(referencedElement) == "symbol" {
+            try collectRootElements(
+                from: referencedElement,
+                inheritedAttributes: mergeAttributes(from: referencedElement, with: attrs)
+            )
+        } else {
+            try convertToElements(referencedElement, inheritedAttributes: attrs)
+        }
 
         // Check if <use> has x, y, or transform attributes
         let useX = attributeValue(useElement, forName: "x").flatMap { Double($0) }
         let useY = attributeValue(useElement, forName: "y").flatMap { Double($0) }
         let useTransform = parseTransform(from: useElement)
 
-        // Determine if we need to wrap in a group (for position offset or transform)
-        let needsGroup = useX != nil || useY != nil || useTransform != nil
-
-        // Parse the referenced element's content
-        var resolvedPaths: [SVGPath] = []
-        var resolvedGroups: [SVGGroup] = []
-
-        try resolveReferencedContent(
-            referencedElement,
-            into: &resolvedPaths,
-            groups: &resolvedGroups,
-            inheritedAttributes: attrs,
-            depth: depth
-        )
-
-        // If we need to wrap in a group, create one
-        if needsGroup {
-            let transform = combineTransform(useTransform, withOffset: (useX, useY))
-            let group = SVGGroup(
-                transform: transform,
-                clipPath: nil,
-                paths: resolvedPaths,
-                children: resolvedGroups,
-                opacity: attrs["opacity"].flatMap { Double($0) }
-            )
-            return ([], [group])
+        guard useX != nil || useY != nil || useTransform != nil else {
+            return elements
         }
 
-        return (resolvedPaths, resolvedGroups)
+        return [.group(SVGGroup(
+            transform: combineTransform(useTransform, withOffset: (useX, useY)),
+            paths: childPaths(elements),
+            children: childGroups(elements),
+            opacity: attrs["opacity"].flatMap { Double($0) },
+            elements: elements
+        ))]
+    }
+
+    /// Returns the direct paths, without the content of groups
+    private func childPaths(_ elements: [SVGElement]) -> [SVGPath] {
+        elements.compactMap { if case let .path(path) = $0 { path } else { nil } }
+    }
+
+    /// Returns the direct groups
+    private func childGroups(_ elements: [SVGElement]) -> [SVGGroup] {
+        elements.compactMap { if case let .group(group) = $0 { group } else { nil } }
+    }
+
+    /// Returns all paths in document order, with the content of groups
+    private func flattenPaths(_ elements: [SVGElement]) -> [SVGPath] {
+        elements.flatMap { element -> [SVGPath] in
+            switch element {
+            case let .path(path): [path]
+            case let .group(group): flattenPaths(group.elements)
+            }
+        }
     }
 
     /// Combines a transform with an x/y offset, creating a new transform
@@ -1121,59 +1136,6 @@ public final class SVGParser: @unchecked Sendable { // swiftlint:disable:this ty
         return nil
     }
 
-    /// Resolves content from a referenced element (symbol, g, path, etc.)
-    private func resolveReferencedContent(
-        _ element: XMLElement,
-        into paths: inout [SVGPath],
-        groups: inout [SVGGroup],
-        inheritedAttributes: [String: String],
-        depth: Int
-    ) throws {
-        let name = elementName(element)
-
-        // For <symbol>, process its children
-        if name == "symbol" || name == "g" {
-            for child in element.children ?? [] {
-                if let childElement = child as? XMLElement {
-                    try resolveReferencedContent(
-                        childElement,
-                        into: &paths,
-                        groups: &groups,
-                        inheritedAttributes: inheritedAttributes,
-                        depth: depth
-                    )
-                }
-            }
-            return
-        }
-
-        // For <use>, recursively resolve
-        if name == "use" {
-            let (usePaths, useGroups) = try resolveUseElement(
-                element,
-                inheritedAttributes: inheritedAttributes,
-                depth: depth + 1
-            )
-            paths.append(contentsOf: usePaths)
-            groups.append(contentsOf: useGroups)
-            return
-        }
-
-        // For <path>, create path
-        if name == "path", let pathData = attributeValue(element, forName: "d") {
-            let pathAttrs = mergeAttributes(from: element, with: inheritedAttributes)
-            let path = try createSVGPath(pathData: pathData, attributes: pathAttrs)
-            paths.append(path)
-            return
-        }
-
-        // For other shapes, convert to path
-        let attrs = mergeAttributes(from: element, with: inheritedAttributes)
-        if let path = try convertShapeToPath(element, attributes: attrs) {
-            paths.append(path)
-        }
-    }
-
     private func collectGroups(
         from element: XMLElement,
         into groups: inout [SVGGroup],
@@ -1190,9 +1152,8 @@ public final class SVGParser: @unchecked Sendable { // swiftlint:disable:this ty
                 groups.append(group)
             } else if name == "use" {
                 // Process <use> elements that may create groups
-                let attrs = mergeAttributes(from: childElement, with: inheritedAttributes)
-                let (_, useGroups) = try resolveUseElement(childElement, inheritedAttributes: attrs)
-                groups.append(contentsOf: useGroups)
+                let elements = try resolveUseElement(childElement, inheritedAttributes: inheritedAttributes)
+                groups.append(contentsOf: childGroups(elements))
             } else if name != "defs", name != "mask" {
                 // Skip defs and mask, but recurse into other non-group elements
                 try collectGroups(from: childElement, into: &groups, inheritedAttributes: inheritedAttributes)
@@ -1254,6 +1215,8 @@ public final class SVGParser: @unchecked Sendable { // swiftlint:disable:this ty
                     inheritedClipPath: inheritedClipPath
                 )
                 elements.append(.group(group))
+            } else if name == "use" {
+                elements += try resolveUseElement(childElement, inheritedAttributes: attributes)
             } else if name == "path", let pathData = attributeValue(childElement, forName: "d") {
                 let pathAttrs = overrideAttributes(from: childElement, with: attributes)
                 let path = try createSVGPath(pathData: pathData, attributes: pathAttrs)
